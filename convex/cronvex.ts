@@ -1,45 +1,46 @@
 // Main service code for Cronvex which users user space crons to send recurring
 // http requests on a cron schedule.
 
+import { Crons } from "@convex-dev/crons";
 import { v } from "convex/values";
-import {
-  query,
-  mutation,
-  internalMutation,
-  internalAction,
-} from "./_generated/server";
 import { components, internal } from "./_generated/api";
 import { Id } from "./_generated/dataModel";
-import { getAuthUserId } from "@convex-dev/auth/server";
-import { Crons } from "@convex-dev/crons";
+import { internalAction, internalMutation, query } from "./_generated/server";
 
 const crons = new Crons(components.crons);
 
-export const registerJob = mutation({
+// This is the internal implementation that the SchedulerAgent's tool will call.
+export const internalScheduleHttp = internalMutation({
   args: {
-    url: v.string(),
-    cronspec: v.string(),
+    // Note: We'd get the agentId from the agent's context, not passed in.
+    // This is a simplification for now.
+    agentId: v.id("agents"),
     name: v.optional(v.string()),
+    cronspec: v.string(),
+    url: v.string(),
     method: v.string(),
-    headers: v.optional(v.string()),
-    body: v.optional(v.string()),
+    headersTemplate: v.optional(v.string()),
+    bodyTemplate: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    console.log("registerJob", args);
-    const userId = await getAuthUserId(ctx);
-    if (userId == null) {
-      throw new Error("User not found");
+    // In a real implementation, we'd get the authenticated agentId here
+    // const agentId = await getAuthenticatedAgentId(ctx);
+    if (args.headersTemplate) {
+      new Headers(JSON.parse(args.headersTemplate)); // validate headers
     }
-    if (args.headers) {
-      new Headers(JSON.parse(args.headers)); // validate headers
-    }
-    const jobId = await ctx.db.insert("jobs", {
-      userId,
+    const actionId = await ctx.db.insert("actions", {
+      type: "http",
+      agentId: args.agentId,
       url: args.url,
-      name: args.name,
       method: args.method,
-      headers: args.headers,
-      body: args.body,
+      headersTemplate: args.headersTemplate,
+      bodyTemplate: args.bodyTemplate,
+    });
+    const jobId = await ctx.db.insert("jobs", {
+      agentId: args.agentId,
+      name: args.name,
+      actionId,
+      cronspec: args.cronspec,
     });
     const cronId = await crons.register(
       ctx,
@@ -51,76 +52,87 @@ export const registerJob = mutation({
       { id: jobId }
     );
     await ctx.db.patch(jobId, { cronId });
+    return jobId;
   },
 });
 
-export const deleteJobs = mutation({
+export const internalDeleteJobs = internalMutation({
   args: {
-    ids: v.array(v.id("jobs")),
+    // agentId: v.id("agents"),
+    jobIds: v.array(v.id("jobs")),
   },
   handler: async (ctx, args) => {
-    const userId = await getAuthUserId(ctx);
-    if (userId == null) {
-      throw new Error("User not found");
-    }
+    // const agentId = await getAuthenticatedAgentId(ctx);
     await Promise.all(
-      args.ids.map(async (id) => {
+      args.jobIds.map(async (id) => {
         const job = await ctx.db.get(id);
         if (job == null) {
           throw new Error("Job not found");
         }
-        if (job.userId !== userId) {
-          throw new Error("User not authorized to delete job");
-        }
+        // if (job.agentId !== agentId) {
+        //   throw new Error("Agent not authorized to delete job");
+        // }
         if (job.cronId == null) {
           throw new Error("Cron not found");
         }
         await crons.delete(ctx, { id: job.cronId });
+        await ctx.db.delete(job.actionId);
         await ctx.db.delete(id);
       })
     );
   },
 });
 
-export type JobWithCron = {
+export type JobWithRequest = {
   _id: Id<"jobs">;
   _creationTime: number;
-  userId: Id<"users">;
+  agentId: Id<"agents">;
   name?: string | undefined;
-  url: string;
-  method: string;
-  headers?: string | undefined;
-  body?: string | undefined;
+  actionId: Id<"actions">;
+  cronspec: string;
   cronId?: string | undefined;
-  cronspec?: string;
+  request: {
+    url: string;
+    method: string;
+    headersTemplate?: string | undefined;
+    bodyTemplate?: string | undefined;
+  };
 };
 
-export const listJobs = query({
+export const internalListJobs = query({
+  args: {
+    // agentId: v.id("agents"),
+  },
   handler: async (ctx) => {
-    const userId = await getAuthUserId(ctx);
-    if (userId == null) {
-      return [];
-    }
-    const jobsWithCrons: JobWithCron[] = await ctx.db
+    // const agentId = await getAuthenticatedAgentId(ctx);
+    const jobs = await ctx.db
       .query("jobs")
-      .withIndex("userId", (q) => q.eq("userId", userId))
+      // .withIndex("agentId", (q) => q.eq("agentId", agentId))
       .collect();
-    await Promise.all(
-      jobsWithCrons.map(async (jobWithCron) => {
-        if (jobWithCron.cronId == null) {
-          throw new Error("Cron not found");
+    const jobsWithActions: JobWithRequest[] = await Promise.all(
+      jobs.map(async (job) => {
+        const action = await ctx.db.get(job.actionId);
+        if (action === null) {
+          throw new Error("Action not found");
         }
-        const cron = await crons.get(ctx, { id: jobWithCron.cronId });
-        if (cron == null) {
-          throw new Error("Cron not found");
+        if (action.type !== "http") {
+          // This query is specific to HTTP actions for now.
+          // A more general implementation would handle all action types.
+          return null;
         }
-        if (cron.schedule.kind !== "cron") {
-          throw new Error("Expected cron schedule");
-        }
-        jobWithCron.cronspec = cron.schedule.cronspec;
+        const { agentId: _, ...rest } = action;
+        return {
+          ...job,
+          request: {
+            url: rest.url,
+            method: rest.method,
+            headersTemplate: rest.headersTemplate,
+            bodyTemplate: rest.bodyTemplate,
+          },
+        };
       })
     );
-    return jobsWithCrons;
+    return jobsWithActions.filter((j) => j !== null);
   },
 });
 
@@ -133,25 +145,44 @@ export const callWebhook = internalMutation({
     if (job == null) {
       throw new Error("Job not found");
     }
+    const action = await ctx.db.get(job.actionId);
+    if (action == null) {
+      throw new Error("Action not found");
+    }
+    if (action.type !== "http") {
+      throw new Error(`Action type ${action.type} not supported for webhooks.`);
+    }
     await ctx.scheduler.runAfter(0, internal.cronvex.fetcher, {
-      userId: job.userId,
-      url: job.url,
-      method: job.method,
-      headers: job.headers,
-      body: job.body,
+      agentId: job.agentId,
+      actionId: job.actionId,
+      url: action.url,
+      method: action.method,
+      headersTemplate: action.headersTemplate,
+      bodyTemplate: action.bodyTemplate,
     });
   },
 });
 
 export const fetcher = internalAction({
   args: {
-    userId: v.id("users"),
+    agentId: v.id("agents"),
+    actionId: v.id("actions"),
     url: v.string(),
     method: v.string(),
-    headers: v.optional(v.string()),
-    body: v.optional(v.string()),
+    headersTemplate: v.optional(v.string()),
+    bodyTemplate: v.optional(v.string()),
   },
-  handler: async (ctx, { userId, url, method, headers, body }) => {
+  handler: async (
+    ctx,
+    { agentId, actionId, url, method, headersTemplate, bodyTemplate }
+  ) => {
+    const now = new Date().toISOString();
+    const headers = headersTemplate
+      ? headersTemplate.replaceAll("{{now_iso}}", now)
+      : undefined;
+    const body = bodyTemplate
+      ? bodyTemplate.replaceAll("{{now_iso}}", now)
+      : undefined;
     const fetchOptions: RequestInit = {
       method,
     };
@@ -189,49 +220,37 @@ export const fetcher = internalAction({
     }
 
     await ctx.runMutation(internal.cronvex.log, {
-      userId,
-      url,
-      method,
-      headers,
-      body,
-      status: responseStatus,
-      response: responseBody,
+      agentId,
+      actionId,
+      status: responseStatus ? "success" : "failure",
+      log: responseBody,
     });
   },
 });
 
 export const log = internalMutation({
   args: {
-    userId: v.id("users"),
-    url: v.string(),
-    method: v.string(),
-    headers: v.optional(v.string()),
-    body: v.optional(v.string()),
-    status: v.float64(),
-    response: v.string(),
+    agentId: v.id("agents"),
+    actionId: v.id("actions"),
+    status: v.string(),
+    log: v.string(),
   },
   handler: async (ctx, args) => {
-    await ctx.db.insert("weblogs", {
-      userId: args.userId,
-      url: args.url,
-      method: args.method,
-      headers: args.headers,
-      body: args.body,
+    await ctx.db.insert("actionLogs", {
+      agentId: args.agentId,
+      actionId: args.actionId,
       status: args.status,
-      response: args.response,
+      log: args.log,
     });
   },
 });
 
 export const tailLogs = query({
   handler: async (ctx) => {
-    const userId = await getAuthUserId(ctx);
-    if (userId == null) {
-      return [];
-    }
+    // const agentId = await getAuthenticatedAgentId(ctx);
     return await ctx.db
-      .query("weblogs")
-      .withIndex("userId", (q) => q.eq("userId", userId))
+      .query("actionLogs")
+      // .withIndex("agentId", (q) => q.eq("agentId", agentId))
       .order("desc")
       .take(10);
   },
