@@ -1,19 +1,33 @@
 // Main service code for Cronvex which users user space crons to send recurring
 // http requests on a cron schedule.
 
-import { v } from "convex/values";
-import {
-  query,
-  mutation,
-  internalMutation,
-  internalAction,
-} from "./_generated/server";
-import { components, internal } from "./_generated/api";
-import { Id } from "./_generated/dataModel";
 import { getAuthUserId } from "@convex-dev/auth/server";
 import { Crons } from "@convex-dev/crons";
+import { v } from "convex/values";
+import { components, internal } from "./_generated/api";
+
+import { Id } from "./_generated/dataModel";
+import {
+  internalAction,
+  internalMutation,
+  mutation,
+  MutationCtx,
+  query,
+  QueryCtx,
+} from "./_generated/server";
 
 const crons = new Crons(components.crons);
+
+const validateHeaders = (headers?: string) => {
+  if (headers) {
+    try {
+      new Headers(JSON.parse(headers));
+    } catch (error) {
+      console.error(error);
+      throw new Error("Invalid headers format");
+    }
+  }
+};
 
 export const registerJob = mutation({
   args: {
@@ -25,22 +39,19 @@ export const registerJob = mutation({
     body: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    console.log("registerJob", args);
-    const userId = await getAuthUserId(ctx);
-    if (userId == null) {
-      throw new Error("User not found");
-    }
-    if (args.headers) {
-      new Headers(JSON.parse(args.headers)); // validate headers
-    }
+    const userId = await getAuthenticatedUserId(ctx);
+    validateHeaders(args.headers);
+
+    const { url, name, method, headers, body } = args;
     const jobId = await ctx.db.insert("jobs", {
       userId,
-      url: args.url,
-      name: args.name,
-      method: args.method,
-      headers: args.headers,
-      body: args.body,
+      url,
+      name,
+      method,
+      headers,
+      body,
     });
+
     const cronId = await crons.register(
       ctx,
       {
@@ -59,28 +70,30 @@ export const deleteJobs = mutation({
     ids: v.array(v.id("jobs")),
   },
   handler: async (ctx, args) => {
-    const userId = await getAuthUserId(ctx);
-    if (userId == null) {
-      throw new Error("User not found");
+    const userId = await getAuthenticatedUserId(ctx);
+    for (const id of args.ids) {
+      await deleteJob(ctx, { id, userId });
     }
-    await Promise.all(
-      args.ids.map(async (id) => {
-        const job = await ctx.db.get(id);
-        if (job == null) {
-          throw new Error("Job not found");
-        }
-        if (job.userId !== userId) {
-          throw new Error("User not authorized to delete job");
-        }
-        if (job.cronId == null) {
-          throw new Error("Cron not found");
-        }
-        await crons.delete(ctx, { id: job.cronId });
-        await ctx.db.delete(id);
-      })
-    );
   },
 });
+
+async function deleteJob(
+  ctx: MutationCtx,
+  args: { id: Id<"jobs">; userId: Id<"users"> }
+) {
+  const job = await ctx.db.get(args.id);
+  if (!job) {
+    throw new Error("Job not found");
+  }
+  if (job.userId !== args.userId) {
+    throw new Error("User not authorized to delete job");
+  }
+  if (!job.cronId) {
+    throw new Error("Cron not found");
+  }
+  await crons.delete(ctx, { id: job.cronId });
+  await ctx.db.delete(args.id);
+}
 
 export type JobWithCron = {
   _id: Id<"jobs">;
@@ -97,32 +110,28 @@ export type JobWithCron = {
 
 export const listJobs = query({
   handler: async (ctx) => {
-    const userId = await getAuthUserId(ctx);
-    if (userId == null) {
-      return [];
-    }
-    const jobsWithCrons: JobWithCron[] = await ctx.db
+    const userId = await getAuthenticatedUserId(ctx);
+    const jobs = await ctx.db
       .query("jobs")
       .withIndex("userId", (q) => q.eq("userId", userId))
       .collect();
-    await Promise.all(
-      jobsWithCrons.map(async (jobWithCron) => {
-        if (jobWithCron.cronId == null) {
-          throw new Error("Cron not found");
-        }
-        const cron = await crons.get(ctx, { id: jobWithCron.cronId });
-        if (cron == null) {
-          throw new Error("Cron not found");
-        }
-        if (cron.schedule.kind !== "cron") {
-          throw new Error("Expected cron schedule");
-        }
-        jobWithCron.cronspec = cron.schedule.cronspec;
-      })
-    );
-    return jobsWithCrons;
+    return Promise.all(jobs.map((job) => augmentJobWithCron(ctx, job)));
   },
 });
+
+async function augmentJobWithCron(ctx: QueryCtx, job: JobWithCron) {
+  if (!job.cronId) {
+    throw new Error("Cron not found for job");
+  }
+  const cron = await crons.get(ctx, { id: job.cronId });
+  if (!cron) {
+    throw new Error("Cron not found");
+  }
+  if (cron.schedule.kind !== "cron") {
+    throw new Error("Expected cron schedule");
+  }
+  return { ...job, cronspec: cron.schedule.cronspec };
+}
 
 export const callWebhook = internalMutation({
   args: {
@@ -130,7 +139,7 @@ export const callWebhook = internalMutation({
   },
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.id);
-    if (job == null) {
+    if (!job) {
       throw new Error("Job not found");
     }
     await ctx.scheduler.runAfter(0, internal.cronvex.fetcher, {
@@ -143,6 +152,29 @@ export const callWebhook = internalMutation({
   },
 });
 
+const buildFetchOptions = (method: string, headers?: string, body?: string) => {
+  const fetchOptions: RequestInit = { method };
+  if (headers) {
+    fetchOptions.headers = new Headers(JSON.parse(headers));
+  }
+  if (body) {
+    fetchOptions.body = body;
+  }
+  return fetchOptions;
+};
+
+const performFetch = async (url: string, options: RequestInit) => {
+  try {
+    const response = await fetch(url, options);
+    const responseBody = await response.text();
+    return { status: response.status, body: responseBody, error: null };
+  } catch (error) {
+    const errorMessage =
+      error instanceof Error ? error.message : "Unknown fetch error";
+    return { status: 500, body: `Fetch error: ${errorMessage}`, error };
+  }
+};
+
 export const fetcher = internalAction({
   args: {
     userId: v.id("users"),
@@ -152,41 +184,11 @@ export const fetcher = internalAction({
     body: v.optional(v.string()),
   },
   handler: async (ctx, { userId, url, method, headers, body }) => {
-    const fetchOptions: RequestInit = {
-      method,
-    };
-    if (headers) {
-      fetchOptions.headers = new Headers(JSON.parse(headers));
-    }
-    if (body) {
-      fetchOptions.body = body;
-    }
-
-    let response: Response | null = null;
-    let responseBody: string = "";
-    let responseStatus: number | null = null;
-
-    try {
-      response = await fetch(url, fetchOptions);
-      responseStatus = response.status;
-    } catch (error) {
-      responseStatus = 500;
-      responseBody =
-        error instanceof Error
-          ? `Fetch error: ${error.message}`
-          : "Unknown fetch error";
-    }
-
-    if (response) {
-      try {
-        responseBody = await response.text();
-      } catch (error) {
-        responseBody =
-          error instanceof Error
-            ? `Error reading response text: ${error.message}`
-            : "Unknown error reading response text";
-      }
-    }
+    const fetchOptions = buildFetchOptions(method, headers, body);
+    const { status, body: responseBody } = await performFetch(
+      url,
+      fetchOptions
+    );
 
     await ctx.runMutation(internal.cronvex.log, {
       userId,
@@ -194,7 +196,7 @@ export const fetcher = internalAction({
       method,
       headers,
       body,
-      status: responseStatus,
+      status,
       response: responseBody,
     });
   },
@@ -211,28 +213,27 @@ export const log = internalMutation({
     response: v.string(),
   },
   handler: async (ctx, args) => {
-    await ctx.db.insert("weblogs", {
-      userId: args.userId,
-      url: args.url,
-      method: args.method,
-      headers: args.headers,
-      body: args.body,
-      status: args.status,
-      response: args.response,
-    });
+    await ctx.db.insert("weblogs", args);
   },
 });
 
 export const tailLogs = query({
   handler: async (ctx) => {
-    const userId = await getAuthUserId(ctx);
-    if (userId == null) {
-      return [];
-    }
-    return await ctx.db
+    const userId = await getAuthenticatedUserId(ctx);
+    return ctx.db
       .query("weblogs")
       .withIndex("userId", (q) => q.eq("userId", userId))
       .order("desc")
       .take(10);
   },
 });
+
+async function getAuthenticatedUserId(
+  ctx: QueryCtx | MutationCtx
+): Promise<Id<"users">> {
+  const userId = await getAuthUserId(ctx);
+  if (userId === null) {
+    throw new Error("User not authenticated");
+  }
+  return userId;
+}
